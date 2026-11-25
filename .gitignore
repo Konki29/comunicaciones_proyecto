@@ -1,6 +1,15 @@
 __pycache__/
+*.pyc
+.ipynb_checkpoints/
 
 venv/
+.venv/
 
 .env
 .DS_Store
+
+# Datasets pesados y archivos comprimidos
+*.zip
+data/raw/v2aix/
+data/processed/
+
