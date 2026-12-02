@@ -1,4 +1,6 @@
-from src.v2x_decoder import BTP_PORT_DENM, ROOT_DIR, decode_pcap
+from scapy.all import rdpcap
+
+from src.v2x_decoder import BTP_PORT_DENM, ROOT_DIR, decode_pcap, extract_its_payload
 
 DENM_SAMPLE_PCAP = ROOT_DIR / "data/raw/wireshark_samples/etsi-its-denm-unsecured.pcapng"
 
@@ -60,3 +62,40 @@ def test_denm_frame_3_matches_wireshark():
         {"originatingStationID": 1111101, "sequenceNumber": 1},
         {"originatingStationID": 1111101, "sequenceNumber": 2},
     ]
+
+
+def test_geobroadcast_denm_and_beacon_and_secured_classification():
+    geobroadcast_denm = (
+        ROOT_DIR
+        / "data/raw/etsi_testdata/ITS-700d7c85af50ee43787a78af3a8fafc6c2e8cc50-testdata/testdata/test_64_denm.pcap"
+    )
+    pkts = rdpcap(str(geobroadcast_denm))
+    assert len(pkts) == 64
+    btp_port, payload = extract_its_payload(bytes(pkts[0]))
+    assert btp_port == BTP_PORT_DENM
+    assert payload[:2] == b"\x01\x01"  # protocolVersion=1, messageID=1 (DENM)
+
+    beacon_pcap = (
+        ROOT_DIR
+        / "data/raw/etsi_testdata/ITS-700d7c85af50ee43787a78af3a8fafc6c2e8cc50-testdata/testdata/test_10_beacon.pcap"
+    )
+    beacon_results = decode_pcap(beacon_pcap)
+    assert len(beacon_results) == 10
+    assert all(r.status == "non_its_pdu" for r in beacon_results)
+
+    secured_cam = (
+        ROOT_DIR
+        / "data/raw/etsi_testdata/ITS-700d7c85af50ee43787a78af3a8fafc6c2e8cc50-testdata/testdata/test_1_cam_sec_with_cert.pcap"
+    )
+    sec_results = decode_pcap(secured_cam)
+    assert len(sec_results) == 1
+    assert sec_results[0].status == "ok"
+
+    # Encrypted/unsupported IEEE 1609.2 envelope must be classified as unsupported_security, not malformed
+    import pytest
+    from src.v2x_decoder import UnsupportedSecurityError
+
+    fake_encrypted_frame = bytes(12) + b"\x89\x47\x12\x00\x2b\x01\x03\x82\x00\x00\x00\x00\x00"
+    with pytest.raises(UnsupportedSecurityError):
+        extract_its_payload(fake_encrypted_frame)
+
