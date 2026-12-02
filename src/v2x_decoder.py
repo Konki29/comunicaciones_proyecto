@@ -18,13 +18,13 @@ BTP_PORT_DENM = 2002
 BTP_PORT_MAPEM = 2003
 BTP_PORT_SPATEM = 2004
 
-# GeoNetworking extended header sizes (ETSI EN 302 636-4-1) by HeaderType
+# GeoNetworking extended header sizes (ETSI EN 302 636-4-1, Section 9.7) by HeaderType
 GN_EXTENDED_HEADER_SIZES = {
-    1: 28,  # Beacon
-    2: 36,  # GeoUnicast
-    3: 32,  # GeoAnycast
-    4: 32,  # GeoBroadcast
-    5: 28,  # Topologically Scoped Broadcast (SHB=28, multi-hop=32)
+    1: 24,  # Beacon: SO PV (24)
+    2: 48,  # GeoUnicast: SN(2) + Res(2) + SO PV(24) + DE PV(20)
+    3: 44,  # GeoAnycast: SN(2) + Res(2) + SO PV(24) + GeoArea(16)
+    4: 44,  # GeoBroadcast: SN(2) + Res(2) + SO PV(24) + GeoArea(16)
+    5: 28,  # TSB: SHB (SO PV 24 + MediaDep 4) / Multi-hop (SN 2 + Res 2 + SO PV 24)
 }
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -55,6 +55,14 @@ PORT_TO_PDU = {
 }
 
 
+class UnsupportedSecurityError(ValueError):
+    """Raised when an IEEE 1609.2 secured envelope uses a layout not supported by the parser."""
+
+
+class NonItsPduError(ValueError):
+    """Raised for valid GeoNetworking control frames or non-ITS EtherTypes without a BTP/ITS payload."""
+
+
 @dataclass
 class DecodedPacket:
     frame_number: int
@@ -64,6 +72,7 @@ class DecodedPacket:
     payload_bytes: int
     decoded: dict[str, Any] | None
     error: str | None = None
+    status: str = "ok"  # ok | unsupported_security | non_its_pdu | unsupported_port | malformed
 
 
 def compile_cam_spec(asn_files: list[Path] | None = None):
@@ -82,19 +91,19 @@ def compile_is_spec(asn_files: list[Path] | None = None):
 
 
 def _extract_1609dot2_unsecured_payload(data: bytes) -> bytes:
-    """Extract the inner GeoNetworking payload from an IEEE 1609.2 SignedData envelope."""
+    """Extract the inner GeoNetworking payload from an IEEE 1609.2 SignedData/UnsecuredData envelope."""
     if len(data) < 7 or data[0] != 0x03:
-        raise ValueError("Unsupported IEEE 1609.2 version or header")
+        raise UnsupportedSecurityError("Unsupported IEEE 1609.2 version or header")
 
     if data[1] == 0x81:  # signedData
-        # Locate tbsData.payload.data.unsecuredData (0x40 0x03 0x80)
+        # Only the inline tbsData.payload.data.unsecuredData (0x00 0x40 0x03 0x80) layout is parsed
         if data[2:6] != b"\x00\x40\x03\x80":
-            raise ValueError("Unsupported IEEE 1609.2 SignedData structure")
+            raise UnsupportedSecurityError("IEEE 1609.2 SignedData layout not supported (e.g. full certificate)")
         pos = 6
     elif data[1] == 0x80:  # unsecuredData directly
         pos = 2
     else:
-        raise ValueError(f"Unsupported IEEE 1609.2 content type: 0x{data[1]:02x}")
+        raise UnsupportedSecurityError(f"Unsupported IEEE 1609.2 content type: 0x{data[1]:02x}")
 
     first = data[pos]
     pos += 1
@@ -115,7 +124,7 @@ def extract_its_payload(frame_bytes: bytes) -> tuple[int, bytes]:
 
     ethertype = int.from_bytes(frame_bytes[12:14], "big")
     if ethertype != ETHERTYPE_GEONETWORKING:
-        raise ValueError(f"Unsupported EtherType: 0x{ethertype:04x}")
+        raise NonItsPduError(f"Non-GeoNetworking EtherType: 0x{ethertype:04x}")
 
     pos = 14
     if len(frame_bytes) < pos + 4:
@@ -144,6 +153,8 @@ def extract_its_payload(frame_bytes: bytes) -> tuple[int, bytes]:
         raise ValueError(f"Unsupported GeoNetworking HeaderType: {ht}")
     gpos += ext_size
 
+    if common_nh == 0:
+        raise NonItsPduError("GeoNetworking packet without upper-layer BTP/ITS payload (NextHeader=ANY)")
     if common_nh not in (GN_NH_BTP_A, GN_NH_BTP_B):
         raise ValueError(f"Unsupported GeoNetworking Common NextHeader: {common_nh}")
     if len(gn_body) < gpos + 4:
@@ -179,13 +190,20 @@ def decode_pcap(pcap_path: Path | str, specs: dict[str, Any] | None = None) -> l
             pdu_name = PORT_TO_PDU.get(btp_port)
             if pdu_name is None or pdu_name not in specs:
                 results.append(
-                    DecodedPacket(idx, ts, btp_port, pdu_name, len(payload), None, f"Unsupported BTP port: {btp_port}")
+                    DecodedPacket(
+                        idx, ts, btp_port, pdu_name, len(payload), None,
+                        f"Unsupported BTP port: {btp_port}", status="unsupported_port",
+                    )
                 )
                 continue
             decoded = specs[pdu_name].decode(pdu_name, payload)
-            results.append(DecodedPacket(idx, ts, btp_port, pdu_name, len(payload), decoded))
+            results.append(DecodedPacket(idx, ts, btp_port, pdu_name, len(payload), decoded, status="ok"))
+        except UnsupportedSecurityError as exc:
+            results.append(DecodedPacket(idx, ts, None, None, 0, None, str(exc), status="unsupported_security"))
+        except NonItsPduError as exc:
+            results.append(DecodedPacket(idx, ts, None, None, 0, None, str(exc), status="non_its_pdu"))
         except Exception as exc:
-            results.append(DecodedPacket(idx, ts, None, None, 0, None, str(exc)))
+            results.append(DecodedPacket(idx, ts, None, None, 0, None, str(exc), status="malformed"))
 
     return results
 
