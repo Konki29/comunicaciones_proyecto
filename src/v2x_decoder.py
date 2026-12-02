@@ -15,6 +15,8 @@ GN_NH_BTP_B = 2
 
 BTP_PORT_CAM = 2001
 BTP_PORT_DENM = 2002
+BTP_PORT_MAPEM = 2003
+BTP_PORT_SPATEM = 2004
 
 # GeoNetworking extended header sizes (ETSI EN 302 636-4-1) by HeaderType
 GN_EXTENDED_HEADER_SIZES = {
@@ -27,6 +29,7 @@ GN_EXTENDED_HEADER_SIZES = {
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 CDD_ASN = ROOT_DIR / "data/asn1/cdd_ts102894_2/ITS-Container.asn"
+CDD_R2_ASN = ROOT_DIR / "data/asn1/cdd_ts102894_2/ETSI-ITS-CDD.asn"
 CAM_ASN_FILES = [
     CDD_ASN,
     ROOT_DIR / "data/asn1/cam_en302637_2-master/CAM-PDU-Descriptions.asn",
@@ -35,10 +38,20 @@ DENM_ASN_FILES = [
     CDD_ASN,
     ROOT_DIR / "data/asn1/denm_en302637_3/DENM-PDU-Descriptions.asn",
 ]
+IS_ASN_FILES = [
+    CDD_R2_ASN,
+    ROOT_DIR / "data/asn1/is_ts103301/DSRC-region.asn",
+    ROOT_DIR / "data/asn1/is_ts103301/DSRC-addgrp-C.asn",
+    ROOT_DIR / "data/asn1/is_ts103301/DSRC.asn",
+    ROOT_DIR / "data/asn1/is_ts103301/SPATEM-PDU-Descriptions.asn",
+    ROOT_DIR / "data/asn1/is_ts103301/MAPEM-PDU-Descriptions.asn",
+]
 
 PORT_TO_PDU = {
     BTP_PORT_CAM: "CAM",
     BTP_PORT_DENM: "DENM",
+    BTP_PORT_MAPEM: "MAPEM",
+    BTP_PORT_SPATEM: "SPATEM",
 }
 
 
@@ -60,6 +73,11 @@ def compile_cam_spec(asn_files: list[Path] | None = None):
 
 def compile_denm_spec(asn_files: list[Path] | None = None):
     files = [str(p) for p in (asn_files or DENM_ASN_FILES)]
+    return asn1tools.compile_files(files, "uper")
+
+
+def compile_is_spec(asn_files: list[Path] | None = None):
+    files = [str(p) for p in (asn_files or IS_ASN_FILES)]
     return asn1tools.compile_files(files, "uper")
 
 
@@ -143,9 +161,12 @@ def extract_its_payload(frame_bytes: bytes) -> tuple[int, bytes]:
 
 def decode_pcap(pcap_path: Path | str, specs: dict[str, Any] | None = None) -> list[DecodedPacket]:
     if specs is None:
+        is_spec = compile_is_spec()
         specs = {
             "CAM": compile_cam_spec(),
             "DENM": compile_denm_spec(),
+            "SPATEM": is_spec,
+            "MAPEM": is_spec,
         }
 
     packets = rdpcap(str(pcap_path))

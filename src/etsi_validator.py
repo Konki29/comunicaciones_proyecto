@@ -24,6 +24,8 @@ FIELD_SPECS: dict[str, tuple[int, int, int | None]] = {
     "transmissionInterval": (1, 10000, None),
     "detectionTime": (0, 4398046511103, None),
     "referenceTime": (0, 4398046511103, None),
+    "minuteOfTheYear": (0, 527040, 527040),
+    "dSecond": (0, 65535, 65535),
 }
 
 STANDARD_STATION_TYPES = set(range(0, 16)) | {255}
@@ -269,6 +271,104 @@ def validate_denm(msg: dict[str, Any]) -> ValidationResult:
 
     return ValidationResult(
         msg_type="DENM",
+        valid=len(errors) == 0,
+        errors=errors,
+        warnings=warnings,
+        unavailable_fields=unavailable,
+        optional_fields=fields["optional"],
+    )
+
+
+def extract_spatem_fields(msg: dict[str, Any]) -> dict[str, Any]:
+    header = msg.get("header", {})
+    spat = msg.get("spat", {})
+    intersections = spat.get("intersections") or []
+    first_ix = intersections[0] if intersections else {}
+
+    return {
+        "protocolVersion": _get(header, "protocolVersion", "protocol_version"),
+        "messageID": _get(header, "messageId", "messageID", "message_id"),
+        "stationID": _get(header, "stationId", "stationID", "station_id"),
+        "minuteOfTheYear": _get(spat, "timeStamp"),
+        "dSecond": _get(first_ix, "timeStamp"),
+        "intersectionCount": len(intersections),
+        "optional": {
+            "timeStamp": "timeStamp" in spat,
+            "name": "name" in spat,
+            "regional": "regional" in spat,
+        },
+    }
+
+
+def extract_mapem_fields(msg: dict[str, Any]) -> dict[str, Any]:
+    header = msg.get("header", {})
+    map_data = msg.get("map", {})
+    intersections = map_data.get("intersections") or []
+    first_ix = intersections[0] if intersections else {}
+    ref_pt = first_ix.get("refPoint") or {}
+
+    return {
+        "protocolVersion": _get(header, "protocolVersion", "protocol_version"),
+        "messageID": _get(header, "messageId", "messageID", "message_id"),
+        "stationID": _get(header, "stationId", "stationID", "station_id"),
+        "minuteOfTheYear": _get(map_data, "timeStamp"),
+        "latitude": _get(ref_pt, "lat", "latitude"),
+        "longitude": _get(ref_pt, "long", "longitude"),
+        "intersectionCount": len(intersections),
+        "optional": {
+            "timeStamp": "timeStamp" in map_data,
+            "layerType": "layerType" in map_data,
+            "intersections": "intersections" in map_data,
+            "roadSegments": "roadSegments" in map_data,
+        },
+    }
+
+
+def validate_spatem(msg: dict[str, Any]) -> ValidationResult:
+    fields = extract_spatem_fields(msg)
+    errors: list[str] = []
+    warnings: list[str] = []
+    unavailable: list[str] = []
+
+    _check_field("protocolVersion", fields["protocolVersion"], errors, unavailable)
+    if fields["messageID"] != 4:
+        errors.append(f"Invalid SPATEM messageId={fields['messageID']} (expected 4)")
+    _check_field("stationID", fields["stationID"], errors, unavailable)
+    _check_field("minuteOfTheYear", fields["minuteOfTheYear"], errors, unavailable, required=False)
+    _check_field("dSecond", fields["dSecond"], errors, unavailable, required=False)
+
+    if fields["intersectionCount"] == 0:
+        warnings.append("SPATEM contains 0 intersections")
+
+    return ValidationResult(
+        msg_type="SPATEM",
+        valid=len(errors) == 0,
+        errors=errors,
+        warnings=warnings,
+        unavailable_fields=unavailable,
+        optional_fields=fields["optional"],
+    )
+
+
+def validate_mapem(msg: dict[str, Any]) -> ValidationResult:
+    fields = extract_mapem_fields(msg)
+    errors: list[str] = []
+    warnings: list[str] = []
+    unavailable: list[str] = []
+
+    _check_field("protocolVersion", fields["protocolVersion"], errors, unavailable)
+    if fields["messageID"] != 5:
+        errors.append(f"Invalid MAPEM messageId={fields['messageID']} (expected 5)")
+    _check_field("stationID", fields["stationID"], errors, unavailable)
+    _check_field("minuteOfTheYear", fields["minuteOfTheYear"], errors, unavailable, required=False)
+    _check_field("latitude", fields["latitude"], errors, unavailable, required=False)
+    _check_field("longitude", fields["longitude"], errors, unavailable, required=False)
+
+    if fields["intersectionCount"] == 0:
+        warnings.append("MAPEM contains 0 intersections")
+
+    return ValidationResult(
+        msg_type="MAPEM",
         valid=len(errors) == 0,
         errors=errors,
         warnings=warnings,
