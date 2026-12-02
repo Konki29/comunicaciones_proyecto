@@ -35,6 +35,7 @@ def analyze_pcap_files(pcap_paths: list[Path]) -> pd.DataFrame:
         packets = decode_pcap(path)
         for pkt in packets:
             if pkt.error or pkt.decoded is None:
+                is_malformed = pkt.status == "malformed"
                 rows.append(
                     {
                         "source": path.name,
@@ -42,8 +43,9 @@ def analyze_pcap_files(pcap_paths: list[Path]) -> pd.DataFrame:
                         "timestamp_s": pkt.timestamp,
                         "station_id": None,
                         "size_bytes": pkt.payload_bytes,
-                        "valid": False,
-                        "error_count": 1,
+                        "status": pkt.status,
+                        "valid": False if is_malformed else None,
+                        "error_count": 1 if is_malformed else 0,
                         "warning_count": 0,
                         "errors": pkt.error or "Decode error",
                         "unavailable_fields": [],
@@ -169,8 +171,9 @@ def summarize_dataset(df: pd.DataFrame) -> dict[str, Any]:
     summary: dict[str, Any] = {
         "total_messages": int(len(df)),
         "by_type": df["msg_type"].value_counts().to_dict(),
-        "valid_messages": int(df["valid"].sum()),
-        "invalid_messages": int((~df["valid"]).sum()),
+        "valid_messages": int((df["valid"] == True).sum()),
+        "invalid_messages": int((df["valid"] == False).sum()),
+        "undecodable_messages": int(df["valid"].isna().sum()),
         "unique_stations": int(df["station_id"].dropna().nunique()),
     }
 
