@@ -140,6 +140,7 @@ def _select_v2aix_files(max_v2aix_files: int) -> list[tuple[Path, str]]:
         (ROOT_DIR / "data/raw/v2aix/Stationary/V2X-only/Aachen-Theaterstrasse/scenarios", "RSU Fija"),
         (ROOT_DIR / "data/raw/v2aix/Stationary/V2X-only/Aachen-Ponttor/scenarios", "RSU Fija"),
         (ROOT_DIR / "data/raw/v2aix/Stationary/V2X-only/Aachen-Heinrichsallee/scenarios", "RSU Fija"),
+        (ROOT_DIR / "data/raw/v2aix/Stationary/V2X-only/Aachen-Monheimsallee/scenarios", "RSU Fija"),
     ]
     per_dir = max(1, max_v2aix_files // len(sources))
     selected: list[tuple[Path, str]] = []
