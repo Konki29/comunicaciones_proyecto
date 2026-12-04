@@ -9,6 +9,7 @@ from typing import Any
 import folium
 import matplotlib
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 
 from src.etsi_validator import (
@@ -28,6 +29,33 @@ matplotlib.use("Agg")
 
 DEFAULT_OUTPUT_DIR = ROOT_DIR / "data/processed"
 
+DENM_CAUSE_NAMES = {
+    1: "Tráfico lento / retención",
+    2: "Accidente",
+    3: "Obras en la vía (roadWorks)",
+    6: "Condiciones meteorológicas",
+    9: "Peligro de visibilidad",
+    10: "Precipitación",
+    11: "Adherencia reducida",
+    12: "Subida de nivel de agua",
+    14: "Fuerte viento",
+    91: "Vehículo averiado",
+    94: "Vehículo estacionado",
+    97: "Colisión / emergencia",
+    99: "Vehículo peligroso",
+}
+
+
+def _extract_denm_cause(msg: dict[str, Any]) -> tuple[int | None, str | None]:
+    sit = (msg.get("denm") or {}).get("situation") or {}
+    ev = sit.get("eventType") or sit.get("event_type") or {}
+    cc = ev.get("causeCode") if "causeCode" in ev else ev.get("cause_code")
+    if isinstance(cc, dict) and "value" in cc:
+        cc = cc["value"]
+    if isinstance(cc, int):
+        return cc, DENM_CAUSE_NAMES.get(cc, f"Causa ETSI ({cc})")
+    return None, None
+
 
 def analyze_pcap_files(pcap_paths: list[Path]) -> pd.DataFrame:
     rows: list[dict[str, Any]] = []
@@ -39,6 +67,7 @@ def analyze_pcap_files(pcap_paths: list[Path]) -> pd.DataFrame:
                 rows.append(
                     {
                         "source": path.name,
+                        "environment": "Muestra pcap",
                         "msg_type": pkt.msg_type or "UNKNOWN",
                         "timestamp_s": pkt.timestamp,
                         "station_id": None,
@@ -54,16 +83,20 @@ def analyze_pcap_files(pcap_paths: list[Path]) -> pd.DataFrame:
                         "lon_deg": None,
                         "speed_ms": None,
                         "heading_deg": None,
+                        "cause_code": None,
+                        "cause_label": None,
                     }
                 )
                 continue
 
+            cause_code, cause_label = None, None
             if pkt.msg_type == "CAM":
                 fields = extract_cam_fields(pkt.decoded)
                 val = validate_cam(pkt.decoded)
             elif pkt.msg_type == "DENM":
                 fields = extract_denm_fields(pkt.decoded)
                 val = validate_denm(pkt.decoded)
+                cause_code, cause_label = _extract_denm_cause(pkt.decoded)
             elif pkt.msg_type == "SPATEM":
                 fields = extract_spatem_fields(pkt.decoded)
                 val = validate_spatem(pkt.decoded)
@@ -75,10 +108,12 @@ def analyze_pcap_files(pcap_paths: list[Path]) -> pd.DataFrame:
             rows.append(
                 {
                     "source": path.name,
+                    "environment": "Muestra pcap",
                     "msg_type": pkt.msg_type,
                     "timestamp_s": pkt.timestamp,
                     "station_id": fields["stationID"],
                     "size_bytes": pkt.payload_bytes,
+                    "status": pkt.status,
                     "valid": val.valid,
                     "error_count": len(val.errors),
                     "warning_count": len(val.warnings),
@@ -89,15 +124,59 @@ def analyze_pcap_files(pcap_paths: list[Path]) -> pd.DataFrame:
                     "lon_deg": phys["lon_deg"],
                     "speed_ms": phys["speed_ms"],
                     "heading_deg": phys["heading_deg"],
+                    "cause_code": cause_code,
+                    "cause_label": cause_label,
                 }
             )
     return pd.DataFrame(rows)
 
 
-def analyze_v2aix_json_files(json_paths: list[Path]) -> pd.DataFrame:
-    """Load V2AIX JSON scenarios, validate CAM/DENM against ETSI rules, and match raw sizes."""
+def _select_v2aix_files(max_v2aix_files: int) -> list[tuple[Path, str]]:
+    """Select balanced scenarios across City, Highway, Rural, and Stationary RSUs (with DENMs)."""
+    sources = [
+        (ROOT_DIR / "data/raw/v2aix/Mobile/V2X-only/Aachen/scenarios", "Urbano (Aachen)"),
+        (ROOT_DIR / "data/raw/v2aix/Mobile/V2X-only/Highway/scenarios", "Autopista"),
+        (ROOT_DIR / "data/raw/v2aix/Mobile/V2X-only/Rural/scenarios", "Rural"),
+        (ROOT_DIR / "data/raw/v2aix/Stationary/V2X-only/Aachen-Theaterstrasse/scenarios", "RSU Fija"),
+        (ROOT_DIR / "data/raw/v2aix/Stationary/V2X-only/Aachen-Ponttor/scenarios", "RSU Fija"),
+        (ROOT_DIR / "data/raw/v2aix/Stationary/V2X-only/Aachen-Heinrichsallee/scenarios", "RSU Fija"),
+    ]
+    per_dir = max(1, max_v2aix_files // len(sources))
+    selected: list[tuple[Path, str]] = []
+    seen: set[Path] = set()
+
+    for directory, env_label in sources:
+        if not directory.exists():
+            continue
+        files = sorted(directory.glob("*.json"))
+        # Sample evenly across the folder instead of only taking the first files
+        step = max(1, len(files) // per_dir)
+        for p in files[::step][:per_dir]:
+            if p not in seen:
+                selected.append((p, env_label))
+                seen.add(p)
+
+    # Also include stationary files that actually contain /v2x/denm so real DENMs are represented
+    for directory, env_label in sources[3:]:
+        if not directory.exists():
+            continue
+        for p in sorted(directory.glob("*.json")):
+            if len(selected) >= max_v2aix_files + 15:
+                break
+            if p in seen:
+                continue
+            if b'"/v2x/denm"' in p.read_bytes():
+                selected.append((p, env_label))
+                seen.add(p)
+                if len(selected) >= max_v2aix_files + 15:
+                    break
+
+    return selected
+
+
+def analyze_v2aix_json_files(json_entries: list[tuple[Path, str]]) -> pd.DataFrame:
     rows: list[dict[str, Any]] = []
-    for path in json_paths:
+    for path, env_label in json_entries:
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
 
@@ -118,13 +197,16 @@ def analyze_v2aix_json_files(json_paths: list[Path]) -> pd.DataFrame:
                 fields = extractor(msg)
                 val = validator(msg)
                 phys = to_physical_units(fields)
+                cause_code, cause_label = _extract_denm_cause(msg) if msg_type == "DENM" else (None, None)
                 rows.append(
                     {
                         "source": path.parent.parent.name,
+                        "environment": env_label,
                         "msg_type": msg_type,
                         "timestamp_s": ts_ns * 1e-9,
                         "station_id": fields["stationID"],
                         "size_bytes": raw_sizes_by_ts.get(ts_ns),
+                        "status": "ok",
                         "valid": val.valid,
                         "error_count": len(val.errors),
                         "warning_count": len(val.warnings),
@@ -135,18 +217,35 @@ def analyze_v2aix_json_files(json_paths: list[Path]) -> pd.DataFrame:
                         "lon_deg": phys["lon_deg"],
                         "speed_ms": phys["speed_ms"],
                         "heading_deg": phys["heading_deg"],
+                        "cause_code": cause_code,
+                        "cause_label": cause_label,
                     }
                 )
     return pd.DataFrame(rows)
 
 
+def compute_cam_intervals(df: pd.DataFrame, max_gap_s: float = 2.0) -> pd.DataFrame:
+    """Compute instantaneous inter-CAM delta_t and frequency (Hz) paired with speed."""
+    sub = df[(df["msg_type"] == "CAM") & df["station_id"].notna()].sort_values(
+        ["station_id", "timestamp_s"]
+    ).copy()
+    if sub.empty:
+        return pd.DataFrame()
+
+    sub["dt_s"] = sub.groupby("station_id")["timestamp_s"].diff()
+    valid_dt = sub[(sub["dt_s"] >= 0.05) & (sub["dt_s"] <= max_gap_s)].copy()
+    valid_dt["freq_hz"] = 1.0 / valid_dt["dt_s"]
+    valid_dt["speed_kmh"] = valid_dt["speed_ms"] * 3.6
+    valid_dt["in_etsi_range"] = (valid_dt["freq_hz"] >= 1.0) & (valid_dt["freq_hz"] <= 10.0)
+    return valid_dt
+
+
 def compute_emitter_frequencies(df: pd.DataFrame, msg_type: str = "CAM", max_gap_s: float = 5.0) -> pd.DataFrame:
-    """Compute per-emitter message frequency (Hz) from consecutive timestamps within continuous bursts."""
     sub = df[(df["msg_type"] == msg_type) & df["station_id"].notna()].sort_values(
         ["station_id", "timestamp_s"]
     )
     if sub.empty:
-        return pd.DataFrame(columns=["station_id", "msg_count", "mean_hz", "median_hz", "mean_dt_s"])
+        return pd.DataFrame(columns=["station_id", "environment", "msg_count", "mean_hz", "median_hz", "mean_dt_s"])
 
     records = []
     for station_id, grp in sub.groupby("station_id"):
@@ -158,6 +257,7 @@ def compute_emitter_frequencies(df: pd.DataFrame, msg_type: str = "CAM", max_gap
         records.append(
             {
                 "station_id": int(station_id),
+                "environment": str(grp["environment"].mode().iloc[0]),
                 "msg_count": int(len(grp)),
                 "mean_hz": float(hz.mean()),
                 "median_hz": float(hz.median()),
@@ -171,6 +271,7 @@ def summarize_dataset(df: pd.DataFrame) -> dict[str, Any]:
     summary: dict[str, Any] = {
         "total_messages": int(len(df)),
         "by_type": df["msg_type"].value_counts().to_dict(),
+        "by_environment": df["environment"].value_counts().to_dict(),
         "valid_messages": int((df["valid"] == True).sum()),
         "invalid_messages": int((df["valid"] == False).sum()),
         "undecodable_messages": int(df["valid"].isna().sum()),
@@ -189,6 +290,10 @@ def summarize_dataset(df: pd.DataFrame) -> dict[str, Any]:
                 "max": float(sizes.max()),
             }
     summary["size_bytes"] = size_stats
+
+    denm_causes = df[(df["msg_type"] == "DENM") & df["cause_label"].notna()]["cause_label"].value_counts().to_dict()
+    if denm_causes:
+        summary["denm_causes"] = denm_causes
 
     optional_rates: dict[str, dict[str, float]] = {}
     unavail_rates: dict[str, dict[str, float]] = {}
@@ -213,60 +318,159 @@ def summarize_dataset(df: pd.DataFrame) -> dict[str, Any]:
     return summary
 
 
-def generate_plots(df: pd.DataFrame, freq_df: pd.DataFrame, output_dir: Path) -> list[Path]:
+def build_environment_table(df: pd.DataFrame, cam_intervals: pd.DataFrame) -> pd.DataFrame:
+    rows = []
+    for env, grp in df.groupby("environment"):
+        cam_grp = grp[grp["msg_type"] == "CAM"]
+        spd_kmh = cam_grp["speed_ms"].dropna() * 3.6
+        iv_env = cam_intervals[cam_intervals["environment"] == env] if not cam_intervals.empty else pd.DataFrame()
+        rows.append(
+            {
+                "entorno": env,
+                "mensajes_totales": int(len(grp)),
+                "cam": int((grp["msg_type"] == "CAM").sum()),
+                "denm": int((grp["msg_type"] == "DENM").sum()),
+                "emisores_unicos": int(grp["station_id"].dropna().nunique()),
+                "velocidad_mediana_kmh": round(float(spd_kmh.median()), 1) if not spd_kmh.empty else None,
+                "velocidad_max_kmh": round(float(spd_kmh.max()), 1) if not spd_kmh.empty else None,
+                "frecuencia_mediana_hz": round(float(iv_env["freq_hz"].median()), 2) if not iv_env.empty else None,
+                "cumple_1_10hz_pct": round(100.0 * float(iv_env["in_etsi_range"].mean()), 1) if not iv_env.empty else None,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def generate_plots(df: pd.DataFrame, cam_intervals: pd.DataFrame, output_dir: Path) -> list[Path]:
     output_dir.mkdir(parents=True, exist_ok=True)
     saved: list[Path] = []
 
-    if not freq_df.empty:
-        fig, ax = plt.subplots(figsize=(8, 4.5))
-        ax.hist(freq_df["median_hz"], bins=20, color="#2563eb", alpha=0.8, edgecolor="white")
-        ax.axvline(1.0, color="#dc2626", linestyle="--", label="ETSI min (1 Hz)")
-        ax.axvline(10.0, color="#16a34a", linestyle="--", label="ETSI max (10 Hz)")
-        ax.set_title("CAM Generation Frequency per Emitter (Median Hz)")
-        ax.set_xlabel("Frequency (Hz)")
-        ax.set_ylabel("Number of Emitters")
-        ax.legend()
+    # 1. Frequency vs Speed (proves ETSI EN 302 637-2 dynamic generation rule)
+    iv_spd = cam_intervals[cam_intervals["speed_kmh"].notna()].copy()
+    if not iv_spd.empty:
+        fig, ax = plt.subplots(figsize=(9, 5))
+        env_colors = {
+            "Urbano (Aachen)": "#2563eb",
+            "Autopista": "#dc2626",
+            "Rural": "#16a34a",
+            "RSU Fija": "#9333ea",
+            "Muestra pcap": "#475569",
+        }
+        for env, grp in iv_spd.groupby("environment"):
+            ax.scatter(
+                grp["speed_kmh"],
+                grp["freq_hz"],
+                s=12,
+                alpha=0.35,
+                color=env_colors.get(env, "#64748b"),
+                label=f"{env} (n={len(grp)})",
+            )
+
+        # Binned median curve
+        bins = np.arange(0, max(130, iv_spd["speed_kmh"].max() + 10), 10)
+        iv_spd["spd_bin"] = pd.cut(iv_spd["speed_kmh"], bins=bins, include_lowest=True)
+        med = iv_spd.groupby("spd_bin", observed=True)["freq_hz"].median().dropna()
+        if not med.empty:
+            centers = [interval.mid for interval in med.index]
+            ax.plot(centers, med.values, color="#0f172a", linewidth=2.2, marker="o", markersize=4, label="Mediana por tramo de velocidad")
+
+        ax.axhline(1.0, color="#64748b", linestyle="--", linewidth=1.2, label="Límite ETSI mínimo (1 Hz)")
+        ax.axhline(10.0, color="#b91c1c", linestyle="--", linewidth=1.2, label="Límite ETSI máximo (10 Hz)")
+        ax.set_title("Frecuencia de generación CAM frente a velocidad del vehículo")
+        ax.set_xlabel("Velocidad del vehículo (km/h)")
+        ax.set_ylabel("Frecuencia instantánea CAM (Hz)")
+        ax.set_ylim(0, 11.5)
+        ax.legend(loc="upper right", fontsize=8)
         ax.grid(alpha=0.25)
-        p = output_dir / "cam_frequency_hist.png"
+        p = output_dir / "01_frecuencia_vs_velocidad.png"
         fig.tight_layout()
         fig.savefig(p, dpi=150)
         plt.close(fig)
         saved.append(p)
 
+    # 2. Environment comparison: Speed & Frequency boxplots
+    envs = [e for e in ("Urbano (Aachen)", "Rural", "Autopista", "RSU Fija") if e in df["environment"].values]
+    if envs:
+        fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.8))
+        spd_data = [
+            (df[(df["environment"] == e) & (df["msg_type"] == "CAM")]["speed_ms"].dropna() * 3.6).values
+            for e in envs
+        ]
+        axes[0].boxplot([d for d in spd_data if len(d) > 0], tick_labels=[e for e, d in zip(envs, spd_data) if len(d) > 0], showfliers=False)
+        axes[0].set_title("Distribución de velocidad por entorno")
+        axes[0].set_ylabel("Velocidad (km/h)")
+        axes[0].tick_params(axis="x", rotation=15)
+        axes[0].grid(axis="y", alpha=0.25)
+
+        freq_data = [
+            cam_intervals[cam_intervals["environment"] == e]["freq_hz"].dropna().values
+            for e in envs
+        ]
+        valid_pairs = [(e, d) for e, d in zip(envs, freq_data) if len(d) > 0]
+        if valid_pairs:
+            axes[1].boxplot([d for _, d in valid_pairs], tick_labels=[e for e, _ in valid_pairs], showfliers=False)
+            axes[1].axhline(1.0, color="#64748b", linestyle="--", linewidth=1.0)
+            axes[1].axhline(10.0, color="#b91c1c", linestyle="--", linewidth=1.0)
+            axes[1].set_title("Frecuencia CAM por entorno")
+            axes[1].set_ylabel("Frecuencia (Hz)")
+            axes[1].tick_params(axis="x", rotation=15)
+            axes[1].grid(axis="y", alpha=0.25)
+
+        p = output_dir / "02_entornos_ciudad_vs_autopista.png"
+        fig.tight_layout()
+        fig.savefig(p, dpi=150)
+        plt.close(fig)
+        saved.append(p)
+
+    # 3. Message size comparison by type and source
     sizes_df = df[df["size_bytes"].notna()]
     if not sizes_df.empty:
-        fig, ax = plt.subplots(figsize=(8, 4.5))
-        for mtype, grp in sizes_df.groupby("msg_type"):
-            ax.hist(grp["size_bytes"], bins=20, alpha=0.7, label=f"{mtype} (n={len(grp)})")
-        ax.set_title("V2X Message Size Distribution")
-        ax.set_xlabel("Message Size (bytes)")
-        ax.set_ylabel("Count")
-        ax.legend()
-        ax.grid(alpha=0.25)
-        p = output_dir / "message_sizes.png"
+        fig, ax = plt.subplots(figsize=(8.5, 4.5))
+        grouped = sizes_df.groupby(["msg_type", "environment"])["size_bytes"].agg(["count", "median", "min", "max"]).reset_index()
+        labels = [f"{r['msg_type']}\n({r['environment']}, n={int(r['count'])})" for _, r in grouped.iterrows()]
+        bars = ax.bar(labels, grouped["median"], color="#0284c7", alpha=0.85)
+        for bar, (_, r) in zip(bars, grouped.iterrows()):
+            ax.text(
+                bar.get_x() + bar.get_width() / 2,
+                bar.get_height() + 4,
+                f"{r['median']:.0f} B\n[{r['min']:.0f}-{r['max']:.0f}]",
+                ha="center",
+                va="bottom",
+                fontsize=8,
+            )
+        ax.set_title("Tamaño mediano de mensajes V2X por tipo y origen")
+        ax.set_ylabel("Tamaño (bytes)")
+        ax.set_ylim(0, max(grouped["max"].max(), 260) * 1.18)
+        ax.tick_params(axis="x", rotation=12)
+        ax.grid(axis="y", alpha=0.25)
+        p = output_dir / "03_tamanos_mensajes_v2x.png"
         fig.tight_layout()
         fig.savefig(p, dpi=150)
         plt.close(fig)
         saved.append(p)
 
+    # 4. Optional & unavailable fields in CAM
     summary = summarize_dataset(df)
     cam_opt = summary["optional_presence_pct"].get("CAM", {})
     cam_unavail = summary["unavailable_pct"].get("CAM", {})
     if cam_opt or cam_unavail:
-        fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
+        fig, axes = plt.subplots(1, 2, figsize=(12, 4.6))
         if cam_opt:
-            axes[0].barh(list(cam_opt.keys()), list(cam_opt.values()), color="#0ea5e9")
-            axes[0].set_xlim(0, 100)
-            axes[0].set_xlabel("Presence (%)")
-            axes[0].set_title("CAM Optional Fields Presence")
+            bars = axes[0].barh(list(cam_opt.keys()), list(cam_opt.values()), color="#0ea5e9")
+            axes[0].set_xlim(0, 115)
+            axes[0].set_xlabel("Presencia (%)")
+            axes[0].set_title("Campos opcionales presentes en CAM")
+            for b in bars:
+                axes[0].text(b.get_width() + 1.5, b.get_y() + b.get_height() / 2, f"{b.get_width():.1f}%", va="center", fontsize=8)
         if cam_unavail:
-            axes[1].barh(list(cam_unavail.keys()), list(cam_unavail.values()), color="#f59e0b")
-            axes[1].set_xlim(0, 100)
-            axes[1].set_xlabel("Unavailable (%)")
-            axes[1].set_title("CAM Unavailable Sentinel Values")
+            bars = axes[1].barh(list(cam_unavail.keys()), list(cam_unavail.values()), color="#f59e0b")
+            axes[1].set_xlim(0, 115)
+            axes[1].set_xlabel("Marcados como unavailable (%)")
+            axes[1].set_title("Campos con valor reservado 'unavailable' en CAM")
+            for b in bars:
+                axes[1].text(b.get_width() + 1.5, b.get_y() + b.get_height() / 2, f"{b.get_width():.1f}%", va="center", fontsize=8)
         for ax in axes:
             ax.grid(axis="x", alpha=0.25)
-        p = output_dir / "optional_and_unavailable_fields.png"
+        p = output_dir / "04_campos_opcionales_y_unavailable.png"
         fig.tight_layout()
         fig.savefig(p, dpi=150)
         plt.close(fig)
@@ -275,14 +479,24 @@ def generate_plots(df: pd.DataFrame, freq_df: pd.DataFrame, output_dir: Path) ->
     return saved
 
 
-def generate_map(df: pd.DataFrame, output_path: Path, max_cam_points: int = 800) -> Path:
+def _speed_color(speed_ms: Any) -> str:
+    if pd.isna(speed_ms):
+        return "#64748b"
+    kmh = float(speed_ms) * 3.6
+    if kmh < 5.0:
+        return "#64748b"  # Parado / muy lento
+    if kmh < 50.0:
+        return "#2563eb"  # Urbano
+    return "#ea580c"      # Rápido / Autopista
+
+
+def generate_map(df: pd.DataFrame, output_path: Path, max_cam_points: int = 1200) -> Path:
     geo = df[df["lat_deg"].notna() & df["lon_deg"].notna()].copy()
     if geo.empty:
         raise ValueError("No valid geographic coordinates available to build map")
 
     center = [float(geo["lat_deg"].median()), float(geo["lon_deg"].median())]
-    # Esri ArcGIS tiles work from local file:// URLs with no API key and no OSM Referer block
-    fmap = folium.Map(location=center, zoom_start=13, tiles=None)
+    fmap = folium.Map(location=center, zoom_start=12, tiles=None)
     folium.TileLayer(
         tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
         attr="Esri World Street Map",
@@ -294,7 +508,7 @@ def generate_map(df: pd.DataFrame, output_path: Path, max_cam_points: int = 800)
         name="Vista satélite (Esri)",
     ).add_to(fmap)
 
-    cam_layer = folium.FeatureGroup(name="CAM (Posiciones de vehículos)")
+    cam_layer = folium.FeatureGroup(name="CAM (Color = velocidad)")
     denm_layer = folium.FeatureGroup(name="DENM (Eventos / Peligros)")
     mapem_layer = folium.FeatureGroup(name="MAPEM (Intersecciones)")
 
@@ -302,22 +516,16 @@ def generate_map(df: pd.DataFrame, output_path: Path, max_cam_points: int = 800)
     if len(cam_geo) > max_cam_points:
         cam_geo = cam_geo.iloc[:: max(1, len(cam_geo) // max_cam_points)]
 
-    palette = ["#2563eb", "#16a34a", "#9333ea", "#0891b2", "#ea580c", "#db2777"]
-    station_colors: dict[Any, str] = {}
-
     for _, row in cam_geo.iterrows():
-        sid = row["station_id"]
-        if sid not in station_colors:
-            station_colors[sid] = palette[len(station_colors) % len(palette)]
         spd_kmh = f"{row['speed_ms'] * 3.6:.1f} km/h" if pd.notna(row["speed_ms"]) else "N/D"
         popup = (
-            f"<b>CAM</b><br>StationID: {sid}<br>Origen: {row['source']}<br>"
-            f"Velocidad: {spd_kmh}<br>Válido ETSI: {row['valid']}"
+            f"<b>CAM</b><br>StationID: {row['station_id']}<br>Entorno: {row['environment']}<br>"
+            f"Origen: {row['source']}<br>Velocidad: {spd_kmh}<br>Válido ETSI: {row['valid']}"
         )
         folium.CircleMarker(
             location=[row["lat_deg"], row["lon_deg"]],
             radius=3.5,
-            color=station_colors[sid],
+            color=_speed_color(row["speed_ms"]),
             fill=True,
             fill_opacity=0.75,
             popup=popup,
@@ -325,9 +533,10 @@ def generate_map(df: pd.DataFrame, output_path: Path, max_cam_points: int = 800)
 
     denm_geo = geo[geo["msg_type"] == "DENM"].drop_duplicates(subset=["station_id", "lat_deg", "lon_deg"])
     for _, row in denm_geo.iterrows():
+        cause_txt = row["cause_label"] if pd.notna(row.get("cause_label")) else "Evento DENM"
         popup = (
-            f"<b>Evento DENM</b><br>StationID: {row['station_id']}<br>"
-            f"Origen: {row['source']}<br>Válido ETSI: {row['valid']}"
+            f"<b>Evento DENM</b><br>Causa: {cause_txt}<br>StationID: {row['station_id']}<br>"
+            f"Entorno: {row['environment']}<br>Origen: {row['source']}<br>Válido ETSI: {row['valid']}"
         )
         folium.Marker(
             location=[row["lat_deg"], row["lon_deg"]],
@@ -357,7 +566,9 @@ def generate_map(df: pd.DataFrame, output_path: Path, max_cam_points: int = 800)
                 background: white; padding: 10px 14px; border: 1px solid #cbd5e1;
                 border-radius: 6px; font-size: 12px; box-shadow: 0 2px 6px rgba(0,0,0,0.15);">
       <b>Leyenda V2X</b><br>
-      <span style="color:#2563eb;">●</span> CAM (color = StationID)<br>
+      <span style="color:#64748b;">●</span> CAM parado / N/D (&lt; 5 km/h)<br>
+      <span style="color:#2563eb;">●</span> CAM urbano (5–50 km/h)<br>
+      <span style="color:#ea580c;">●</span> CAM rápido / autopista (&gt; 50 km/h)<br>
       <span style="color:#dc2626;">▲</span> Evento DENM<br>
       <span style="color:#16a34a;">▲</span> Intersección MAPEM
     </div>
@@ -369,8 +580,14 @@ def generate_map(df: pd.DataFrame, output_path: Path, max_cam_points: int = 800)
     return output_path
 
 
-def run_pipeline(max_v2aix_files: int = 30, output_dir: Path = DEFAULT_OUTPUT_DIR) -> dict[str, Any]:
+def run_pipeline(max_v2aix_files: int = 120, output_dir: Path = DEFAULT_OUTPUT_DIR) -> dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Remove legacy plot filenames if present
+    for old_name in ("cam_frequency_hist.png", "message_sizes.png", "optional_and_unavailable_fields.png"):
+        old_file = output_dir / old_name
+        if old_file.exists():
+            old_file.unlink()
 
     pcap_paths = [
         ROOT_DIR / "data/raw/wireshark_samples/etsi-its-cam-unsecured.pcapng",
@@ -380,25 +597,13 @@ def run_pipeline(max_v2aix_files: int = 30, output_dir: Path = DEFAULT_OUTPUT_DI
     pcap_paths = [p for p in pcap_paths if p.exists()]
     pcap_df = analyze_pcap_files(pcap_paths)
 
-    v2aix_dirs = [
-        ROOT_DIR / "data/raw/v2aix/Mobile/V2X-only/Aachen/scenarios",
-        ROOT_DIR / "data/raw/v2aix/Mobile/V2X-only/Highway/scenarios",
-        ROOT_DIR / "data/raw/v2aix/Stationary/V2X-only/Aachen-Theaterstrasse/scenarios",
-    ]
-    v2aix_candidates: list[Path] = []
-    per_dir = max(1, max_v2aix_files // len(v2aix_dirs))
-    for d in v2aix_dirs:
-        if d.exists():
-            v2aix_candidates.extend(sorted(d.glob("*.json"))[:per_dir])
-    # Ensure at least one Theaterstrasse scenario with real V2AIX DENMs is included
-    denm_example = ROOT_DIR / "data/raw/v2aix/Stationary/V2X-only/Aachen-Theaterstrasse/scenarios/2024-01-30T16-56-56Z.json"
-    if denm_example.exists() and denm_example not in v2aix_candidates:
-        v2aix_candidates.append(denm_example)
-    v2aix_candidates = v2aix_candidates[:max_v2aix_files]
-    v2aix_df = analyze_v2aix_json_files(v2aix_candidates) if v2aix_candidates else pd.DataFrame()
+    v2aix_entries = _select_v2aix_files(max_v2aix_files)
+    v2aix_df = analyze_v2aix_json_files(v2aix_entries) if v2aix_entries else pd.DataFrame()
 
     combined = pd.concat([pcap_df, v2aix_df], ignore_index=True)
+    cam_intervals = compute_cam_intervals(combined)
     freq_df = compute_emitter_frequencies(combined, msg_type="CAM")
+    env_table = build_environment_table(combined, cam_intervals)
 
     summary = {
         "pcap": summarize_dataset(pcap_df) if not pcap_df.empty else {},
@@ -408,12 +613,17 @@ def run_pipeline(max_v2aix_files: int = 30, output_dir: Path = DEFAULT_OUTPUT_DI
             "emitters_with_bursts": int(len(freq_df)),
             "median_hz_overall": round(float(freq_df["median_hz"].median()), 3) if not freq_df.empty else None,
             "mean_hz_overall": round(float(freq_df["mean_hz"].mean()), 3) if not freq_df.empty else None,
+            "intervals_in_etsi_1_10hz_pct": (
+                round(100.0 * float(cam_intervals["in_etsi_range"].mean()), 2) if not cam_intervals.empty else None
+            ),
         },
+        "environment_comparison": env_table.to_dict(orient="records"),
     }
 
     (output_dir / "summary_report.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     freq_df.to_csv(output_dir / "cam_emitter_frequencies.csv", index=False)
-    generate_plots(combined, freq_df, output_dir)
+    env_table.to_csv(output_dir / "environment_comparison.csv", index=False)
+    generate_plots(combined, cam_intervals, output_dir)
 
     if not combined.empty:
         generate_map(combined, output_dir / "v2x_map.html")
@@ -423,7 +633,7 @@ def run_pipeline(max_v2aix_files: int = 30, output_dir: Path = DEFAULT_OUTPUT_DI
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run V2X ETSI validation, statistics, plots, and map pipeline.")
-    parser.add_argument("--max-v2aix-files", type=int, default=30, help="Max V2AIX scenario JSON files to process")
+    parser.add_argument("--max-v2aix-files", type=int, default=120, help="Max V2AIX scenario JSON files to process")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     args = parser.parse_args()
 
