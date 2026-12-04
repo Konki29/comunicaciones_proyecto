@@ -476,6 +476,62 @@ def generate_plots(df: pd.DataFrame, cam_intervals: pd.DataFrame, output_dir: Pa
         plt.close(fig)
         saved.append(p)
 
+    # 5. Visual ETSI standard compliance vs real traffic anomalies
+    valid_cnt = int((df["valid"] == True).sum())
+    invalid_cnt = int((df["valid"] == False).sum())
+    undec_cnt = int(df["valid"].isna().sum())
+
+    field_violations: Counter[str] = Counter()
+    for err_str in df[df["valid"] == False]["errors"].dropna():
+        for part in str(err_str).split(";"):
+            part = part.strip()
+            if "=" in part:
+                field_violations[part.split("=")[0]] += 1
+            elif part:
+                field_violations[part[:35]] += 1
+
+    fig, axes = plt.subplots(1, 2, figsize=(12.5, 4.8))
+    cats = ["Válido ETSI", "Fuera de perfil / rango", "No decodificable"]
+    vals = [valid_cnt, invalid_cnt, undec_cnt]
+    colors = ["#16a34a", "#dc2626", "#64748b"]
+    bars = axes[0].bar(cats, vals, color=colors, alpha=0.88)
+    total_n = max(1, len(df))
+    for b in bars:
+        h = b.get_height()
+        axes[0].text(
+            b.get_x() + b.get_width() / 2,
+            h + total_n * 0.015,
+            f"{int(h)}\n({100.0 * h / total_n:.1f}%)",
+            ha="center",
+            va="bottom",
+            fontsize=8.5,
+        )
+    axes[0].set_ylim(0, max(vals) * 1.18)
+    axes[0].set_title("Contraste global con rangos ETSI")
+    axes[0].set_ylabel("Número de mensajes")
+    axes[0].grid(axis="y", alpha=0.25)
+
+    if field_violations:
+        top_v = field_violations.most_common(6)
+        v_names = [k for k, _ in top_v]
+        v_counts = [v for _, v in top_v]
+        vb = axes[1].barh(v_names, v_counts, color="#ef4444", alpha=0.88)
+        axes[1].set_xlim(0, max(v_counts) * 1.2)
+        axes[1].set_title("Campos fuera de rango ETSI detectados")
+        axes[1].set_xlabel("Mensajes afectados")
+        for b in vb:
+            axes[1].text(b.get_width() + max(v_counts) * 0.02, b.get_y() + b.get_height() / 2, f"{int(b.get_width())}", va="center", fontsize=8.5)
+    else:
+        axes[1].text(0.5, 0.5, "Sin violaciones de rango ETSI", ha="center", va="center")
+        axes[1].set_title("Campos fuera de rango ETSI detectados")
+    axes[1].grid(axis="x", alpha=0.25)
+
+    p = output_dir / "05_contraste_norma_etsi.png"
+    fig.tight_layout()
+    fig.savefig(p, dpi=150)
+    plt.close(fig)
+    saved.append(p)
+
     return saved
 
 
@@ -490,7 +546,7 @@ def _speed_color(speed_ms: Any) -> str:
     return "#ea580c"      # Rápido / Autopista
 
 
-def generate_map(df: pd.DataFrame, output_path: Path, max_cam_points: int = 1200) -> Path:
+def generate_map(df: pd.DataFrame, output_path: Path, max_cam_points: int = 6000) -> Path:
     geo = df[df["lat_deg"].notna() & df["lon_deg"].notna()].copy()
     if geo.empty:
         raise ValueError("No valid geographic coordinates available to build map")
@@ -508,9 +564,54 @@ def generate_map(df: pd.DataFrame, output_path: Path, max_cam_points: int = 1200
         name="Vista satélite (Esri)",
     ).add_to(fmap)
 
-    cam_layer = folium.FeatureGroup(name="CAM (Color = velocidad)")
+    cam_city_layer = folium.FeatureGroup(name="CAM Urbano / RSU")
+    cam_hw_layer = folium.FeatureGroup(name="CAM Autopista")
+    cam_rural_layer = folium.FeatureGroup(name="CAM Rural")
+    traj_layer = folium.FeatureGroup(name="Trayectorias por coche (StationID)")
     denm_layer = folium.FeatureGroup(name="DENM (Eventos / Peligros)")
     mapem_layer = folium.FeatureGroup(name="MAPEM (Intersecciones)")
+
+    station_palette = [
+        "#2563eb", "#16a34a", "#9333ea", "#0891b2", "#ea580c",
+        "#db2777", "#ca8a04", "#0d9488", "#4f46e5", "#be123c",
+        "#15803d", "#7c3aed", "#0284c7", "#c2410c", "#a21caf",
+    ]
+    station_colors: dict[Any, str] = {}
+    for sid in geo[geo["msg_type"] == "CAM"]["station_id"].dropna().unique():
+        station_colors[sid] = station_palette[len(station_colors) % len(station_palette)]
+
+    # Build continuous trajectory polylines per StationID (split segments if gap > 10s)
+    cam_sorted = geo[geo["msg_type"] == "CAM"].sort_values(["station_id", "timestamp_s"])
+    for sid, grp in cam_sorted.groupby("station_id"):
+        if len(grp) < 2:
+            continue
+        color = station_colors.get(sid, "#2563eb")
+        coords_list: list[list[float]] = []
+        prev_ts: float | None = None
+        for _, row in grp.iterrows():
+            ts = float(row["timestamp_s"])
+            if prev_ts is not None and (ts - prev_ts) > 10.0:
+                if len(coords_list) >= 2:
+                    folium.PolyLine(
+                        coords_list,
+                        color=color,
+                        weight=3,
+                        opacity=0.85,
+                        tooltip=f"StationID: {sid} ({row['environment']})",
+                    ).add_to(traj_layer)
+                coords_list = []
+            coords_list.append([float(row["lat_deg"]), float(row["lon_deg"])])
+            prev_ts = ts
+        if len(coords_list) >= 2:
+            spd_med = grp["speed_ms"].dropna() * 3.6
+            spd_txt = f"{spd_med.median():.1f} km/h" if not spd_med.empty else "N/D"
+            folium.PolyLine(
+                coords_list,
+                color=color,
+                weight=3,
+                opacity=0.85,
+                tooltip=f"StationID: {sid} | {grp['environment'].iloc[0]} | Mediana: {spd_txt} | {len(grp)} msgs",
+            ).add_to(traj_layer)
 
     cam_geo = geo[geo["msg_type"] == "CAM"]
     if len(cam_geo) > max_cam_points:
@@ -518,18 +619,27 @@ def generate_map(df: pd.DataFrame, output_path: Path, max_cam_points: int = 1200
 
     for _, row in cam_geo.iterrows():
         spd_kmh = f"{row['speed_ms'] * 3.6:.1f} km/h" if pd.notna(row["speed_ms"]) else "N/D"
+        sid = row["station_id"]
         popup = (
-            f"<b>CAM</b><br>StationID: {row['station_id']}<br>Entorno: {row['environment']}<br>"
+            f"<b>CAM</b><br>StationID: {sid}<br>Entorno: {row['environment']}<br>"
             f"Origen: {row['source']}<br>Velocidad: {spd_kmh}<br>Válido ETSI: {row['valid']}"
+        )
+        env = row["environment"]
+        target_layer = (
+            cam_hw_layer
+            if env == "Autopista"
+            else cam_rural_layer if env == "Rural" else cam_city_layer
         )
         folium.CircleMarker(
             location=[row["lat_deg"], row["lon_deg"]],
             radius=3.5,
-            color=_speed_color(row["speed_ms"]),
+            color=station_colors.get(sid, "#2563eb"),
             fill=True,
-            fill_opacity=0.75,
+            fill_color=_speed_color(row["speed_ms"]),
+            fill_opacity=0.8,
+            tooltip=f"ID {sid} · {spd_kmh}",
             popup=popup,
-        ).add_to(cam_layer)
+        ).add_to(target_layer)
 
     denm_geo = geo[geo["msg_type"] == "DENM"].drop_duplicates(subset=["station_id", "lat_deg", "lon_deg"])
     for _, row in denm_geo.iterrows():
@@ -556,7 +666,10 @@ def generate_map(df: pd.DataFrame, output_path: Path, max_cam_points: int = 1200
             icon=folium.Icon(color="green", icon="road"),
         ).add_to(mapem_layer)
 
-    cam_layer.add_to(fmap)
+    cam_city_layer.add_to(fmap)
+    cam_hw_layer.add_to(fmap)
+    cam_rural_layer.add_to(fmap)
+    traj_layer.add_to(fmap)
     denm_layer.add_to(fmap)
     mapem_layer.add_to(fmap)
     folium.LayerControl(collapsed=False).add_to(fmap)
