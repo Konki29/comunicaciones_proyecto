@@ -281,7 +281,22 @@ def generate_map(df: pd.DataFrame, output_path: Path, max_cam_points: int = 800)
         raise ValueError("No valid geographic coordinates available to build map")
 
     center = [float(geo["lat_deg"].median()), float(geo["lon_deg"].median())]
-    fmap = folium.Map(location=center, zoom_start=14, tiles="OpenStreetMap")
+    # Esri ArcGIS tiles work from local file:// URLs with no API key and no OSM Referer block
+    fmap = folium.Map(location=center, zoom_start=13, tiles=None)
+    folium.TileLayer(
+        tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
+        attr="Esri World Street Map",
+        name="Mapa callejero (Esri)",
+    ).add_to(fmap)
+    folium.TileLayer(
+        tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+        attr="Esri World Imagery",
+        name="Vista satélite (Esri)",
+    ).add_to(fmap)
+
+    cam_layer = folium.FeatureGroup(name="CAM (Posiciones de vehículos)")
+    denm_layer = folium.FeatureGroup(name="DENM (Eventos / Peligros)")
+    mapem_layer = folium.FeatureGroup(name="MAPEM (Intersecciones)")
 
     cam_geo = geo[geo["msg_type"] == "CAM"]
     if len(cam_geo) > max_cam_points:
@@ -294,31 +309,60 @@ def generate_map(df: pd.DataFrame, output_path: Path, max_cam_points: int = 800)
         sid = row["station_id"]
         if sid not in station_colors:
             station_colors[sid] = palette[len(station_colors) % len(palette)]
-        spd_kmh = f"{row['speed_ms'] * 3.6:.1f} km/h" if pd.notna(row["speed_ms"]) else "N/A"
+        spd_kmh = f"{row['speed_ms'] * 3.6:.1f} km/h" if pd.notna(row["speed_ms"]) else "N/D"
         popup = (
-            f"<b>CAM</b><br>StationID: {sid}<br>Source: {row['source']}<br>"
-            f"Speed: {spd_kmh}<br>ETSI valid: {row['valid']}"
+            f"<b>CAM</b><br>StationID: {sid}<br>Origen: {row['source']}<br>"
+            f"Velocidad: {spd_kmh}<br>Válido ETSI: {row['valid']}"
         )
         folium.CircleMarker(
             location=[row["lat_deg"], row["lon_deg"]],
             radius=3.5,
             color=station_colors[sid],
             fill=True,
-            fill_opacity=0.7,
+            fill_opacity=0.75,
             popup=popup,
-        ).add_to(fmap)
+        ).add_to(cam_layer)
 
     denm_geo = geo[geo["msg_type"] == "DENM"].drop_duplicates(subset=["station_id", "lat_deg", "lon_deg"])
     for _, row in denm_geo.iterrows():
         popup = (
-            f"<b>DENM Event</b><br>StationID: {row['station_id']}<br>"
-            f"Source: {row['source']}<br>ETSI valid: {row['valid']}"
+            f"<b>Evento DENM</b><br>StationID: {row['station_id']}<br>"
+            f"Origen: {row['source']}<br>Válido ETSI: {row['valid']}"
         )
         folium.Marker(
             location=[row["lat_deg"], row["lon_deg"]],
             popup=popup,
             icon=folium.Icon(color="red", icon="exclamation-sign"),
-        ).add_to(fmap)
+        ).add_to(denm_layer)
+
+    mapem_geo = geo[geo["msg_type"] == "MAPEM"].drop_duplicates(subset=["station_id", "lat_deg", "lon_deg"])
+    for _, row in mapem_geo.iterrows():
+        popup = (
+            f"<b>Intersección MAPEM</b><br>StationID: {row['station_id']}<br>"
+            f"Origen: {row['source']}<br>Válido ETSI: {row['valid']}"
+        )
+        folium.Marker(
+            location=[row["lat_deg"], row["lon_deg"]],
+            popup=popup,
+            icon=folium.Icon(color="green", icon="road"),
+        ).add_to(mapem_layer)
+
+    cam_layer.add_to(fmap)
+    denm_layer.add_to(fmap)
+    mapem_layer.add_to(fmap)
+    folium.LayerControl(collapsed=False).add_to(fmap)
+
+    legend_html = """
+    <div style="position: fixed; bottom: 24px; left: 24px; z-index: 9999;
+                background: white; padding: 10px 14px; border: 1px solid #cbd5e1;
+                border-radius: 6px; font-size: 12px; box-shadow: 0 2px 6px rgba(0,0,0,0.15);">
+      <b>Leyenda V2X</b><br>
+      <span style="color:#2563eb;">●</span> CAM (color = StationID)<br>
+      <span style="color:#dc2626;">▲</span> Evento DENM<br>
+      <span style="color:#16a34a;">▲</span> Intersección MAPEM
+    </div>
+    """
+    fmap.get_root().html.add_child(folium.Element(legend_html))
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     fmap.save(str(output_path))
@@ -336,10 +380,21 @@ def run_pipeline(max_v2aix_files: int = 30, output_dir: Path = DEFAULT_OUTPUT_DI
     pcap_paths = [p for p in pcap_paths if p.exists()]
     pcap_df = analyze_pcap_files(pcap_paths)
 
-    v2aix_candidates = sorted(
-        list((ROOT_DIR / "data/raw/v2aix/Mobile/V2X-only/Aachen/scenarios").glob("*.json"))
-        + list((ROOT_DIR / "data/raw/v2aix/Stationary/V2X-only/Aachen-Theaterstrasse/scenarios").glob("*.json"))
-    )[:max_v2aix_files]
+    v2aix_dirs = [
+        ROOT_DIR / "data/raw/v2aix/Mobile/V2X-only/Aachen/scenarios",
+        ROOT_DIR / "data/raw/v2aix/Mobile/V2X-only/Highway/scenarios",
+        ROOT_DIR / "data/raw/v2aix/Stationary/V2X-only/Aachen-Theaterstrasse/scenarios",
+    ]
+    v2aix_candidates: list[Path] = []
+    per_dir = max(1, max_v2aix_files // len(v2aix_dirs))
+    for d in v2aix_dirs:
+        if d.exists():
+            v2aix_candidates.extend(sorted(d.glob("*.json"))[:per_dir])
+    # Ensure at least one Theaterstrasse scenario with real V2AIX DENMs is included
+    denm_example = ROOT_DIR / "data/raw/v2aix/Stationary/V2X-only/Aachen-Theaterstrasse/scenarios/2024-01-30T16-56-56Z.json"
+    if denm_example.exists() and denm_example not in v2aix_candidates:
+        v2aix_candidates.append(denm_example)
+    v2aix_candidates = v2aix_candidates[:max_v2aix_files]
     v2aix_df = analyze_v2aix_json_files(v2aix_candidates) if v2aix_candidates else pd.DataFrame()
 
     combined = pd.concat([pcap_df, v2aix_df], ignore_index=True)
@@ -360,9 +415,8 @@ def run_pipeline(max_v2aix_files: int = 30, output_dir: Path = DEFAULT_OUTPUT_DI
     freq_df.to_csv(output_dir / "cam_emitter_frequencies.csv", index=False)
     generate_plots(combined, freq_df, output_dir)
 
-    map_source = v2aix_df if not v2aix_df.empty else pcap_df
-    if not map_source.empty:
-        generate_map(map_source, output_dir / "v2x_map.html")
+    if not combined.empty:
+        generate_map(combined, output_dir / "v2x_map.html")
 
     return summary
 
